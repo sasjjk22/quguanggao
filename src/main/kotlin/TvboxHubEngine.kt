@@ -20,11 +20,12 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
 
     companion object {
         // 可在这里填入你的默认 Worker 地址和 Token（也可留空后在资源猫插件设置里填写）
-        private const val DEFAULT_WORKER_URL = ""
+        private const val DEFAULT_WORKER_URL = "https://tv.metvb.de5.net"
         private const val DEFAULT_ACCESS_TOKEN = ""
 
         private const val PREF_WORKER_URL = "tvbox_hub_worker_url"
         private const val PREF_ACCESS_TOKEN = "tvbox_hub_access_token"
+        private const val PREF_CLASS_MODE = "tvbox_hub_class_mode"
         private const val PREF_AD_MODE = "tvbox_hub_ad_mode"
         private const val PREF_CUSTOM_REGEX = "tvbox_hub_custom_regex"
         private const val PREF_DEBUG_LOG = "tvbox_hub_debug_log"
@@ -75,7 +76,7 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
 
     private val workerUrlPref = object : TextEditPreference(
         title = "TVBox Hub 服务端地址（必填）",
-        summary = "填入你的 Cloudflare Worker 域名（如 https://tvbox-hub.xxx.workers.dev）",
+        summary = "填入你的 Cloudflare Worker 根域名（如 https://tvbox-hub.xxx.workers.dev）",
         hint = "https://你的域名"
     ) {
         override fun getText(): String = context.getString(PREF_WORKER_URL, DEFAULT_WORKER_URL)
@@ -97,6 +98,21 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
         override fun onTextChanged(text: String) {
             context.putString(PREF_ACCESS_TOKEN, text.trim())
             context.showToast("访问密钥已保存")
+            refreshUserViews()
+        }
+    }
+
+    private val classModePref = object : TextEditPreference(
+        title = "浏览分类模式（1=完整分类 / 0=精简9大类）",
+        summary = "1：显示电影地区/题材、剧集地区、动漫等完整分类；0：仅显示9个大类",
+        hint = "1"
+    ) {
+        override fun getText(): String = context.getString(PREF_CLASS_MODE, "1")
+
+        override fun onTextChanged(text: String) {
+            val mode = if (text.trim() == "0") "0" else "1"
+            context.putString(PREF_CLASS_MODE, mode)
+            context.showToast(if (mode == "1") "已切换为完整细分分类" else "已切换为精简分类")
             refreshUserViews()
         }
     }
@@ -140,9 +156,9 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
     init {
         id = "tvbox_hub_cloud"
         name = "私人影院(TVBox Hub)"
-        versionCode = 1
-        versionName = "1.0.0"
-        description = "直连自建 Cloudflare TVBox Hub 片库，支持五大分类、豆瓣TOP250、全网混合搜索与手机本地 M3U8 去广告。"
+        versionCode = 2
+        versionName = "1.1.0"
+        description = "直连自建 Cloudflare TVBox Hub 片库，支持完整电影/剧集/动漫分类、豆瓣TOP250、全网混合搜索与手机本地去广告。"
     }
 
     override fun getFaviconUrl(): String = "https://hd.kuktxu.com/favicon.ico"
@@ -154,7 +170,7 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
     override fun isSupportHomeRecommends(): Boolean = false
 
     override fun getPreferences(): List<BasePreference> {
-        return listOf(workerUrlPref, accessTokenPref, adModePref, customRegexPref, debugLogPref)
+        return listOf(workerUrlPref, accessTokenPref, classModePref, adModePref, customRegexPref, debugLogPref)
     }
 
     override fun getHomeRecommends(
@@ -170,22 +186,62 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
         onError: (Throwable) -> Unit,
         onSuccess: (List<VideoClassEntity>) -> Unit
     ) {
-        val tabs = listOf(
-            Triple("🔥 最新推荐", "__latest__", 0),
-            Triple("🏆 豆瓣TOP250", "豆瓣TOP250|douban250", 1),
-            Triple("🎬 电影·最新", "电影|time", 2),
-            Triple("🎬 电影·高分", "电影|score", 3),
-            Triple("📺 电视剧·最新", "电视剧|time", 4),
-            Triple("📺 电视剧·高分", "电视剧|score", 5),
-            Triple("🌸 动漫", "动漫|time", 6),
-            Triple("🎤 综艺", "综艺|time", 7),
-            Triple("🌍 纪录片", "纪录片|time", 8)
-        )
-        val entities = tabs.map { (label, key, w) ->
+        // url 编码格式：mainCat|sub|genre|by
+        val tabs = if (classModePref.getText() == "0") {
+            listOf(
+                "🔥 最新推荐" to "__latest__",
+                "🏆 豆瓣TOP250" to "豆瓣TOP250|||douban250",
+                "🎬 电影·最新" to "电影|||time",
+                "🎬 电影·高分" to "电影|||score",
+                "📺 电视剧·最新" to "电视剧|||time",
+                "📺 电视剧·高分" to "电视剧|||score",
+                "🌸 动漫" to "动漫|||time",
+                "🎤 综艺" to "综艺|||time",
+                "🌍 纪录片" to "纪录片|||time"
+            )
+        } else {
+            listOf(
+                "🔥 最新推荐" to "__latest__",
+                "🏆 豆瓣TOP250" to "豆瓣TOP250|||douban250",
+                "🎬 电影·最新" to "电影|||time",
+                "🎬 电影·高分" to "电影|||score",
+                "国产电影" to "电影|国产电影||time",
+                "港台电影" to "电影|港台电影||time",
+                "欧美电影" to "电影|欧美电影||time",
+                "日韩电影" to "电影|日韩电影||time",
+                "动作片" to "电影||动作|time",
+                "喜剧片" to "电影||喜剧|time",
+                "科幻片" to "电影||科幻|time",
+                "悬疑片" to "电影||悬疑|time",
+                "爱情片" to "电影||爱情|time",
+                "恐怖片" to "电影||恐怖|time",
+                "犯罪片" to "电影||犯罪|time",
+                "战争片" to "电影||战争|time",
+                "📺 剧集·最新" to "电视剧|||time",
+                "📺 剧集·高分" to "电视剧|||score",
+                "国产剧" to "电视剧|国产剧||time",
+                "港剧" to "电视剧|港剧||time",
+                "台剧" to "电视剧|台剧||time",
+                "美剧" to "电视剧|美剧||time",
+                "英剧" to "电视剧|英剧||time",
+                "韩剧" to "电视剧|韩剧||time",
+                "日剧" to "电视剧|日剧||time",
+                "海外剧" to "电视剧|其他海外剧||time",
+                "🌸 动漫·最新" to "动漫|||time",
+                "日漫" to "动漫|日漫||time",
+                "国产动漫" to "动漫|国产动漫||time",
+                "欧美动画" to "动漫|欧美动画||time",
+                "动画电影" to "动漫|动画电影||time",
+                "🎤 综艺·最新" to "综艺|||time",
+                "🌍 纪录片·最新" to "纪录片|||time"
+            )
+        }
+
+        val entities = tabs.mapIndexed { idx, (label, key) ->
             VideoClassEntity().apply {
                 title = safeText(label, 24)
                 url = key
-                weight = w
+                weight = idx
             }
         }
         onSuccess(entities)
@@ -205,10 +261,19 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
                 val queryUrl = if (clazz.url == "__latest__") {
                     apiBase
                 } else {
-                    val parts = clazz.url.split("|", limit = 2)
+                    val parts = clazz.url.split("|", limit = 4)
                     val mainCat = parts.getOrNull(0) ?: ""
-                    val sortBy = parts.getOrNull(1) ?: "time"
-                    "$apiBase?t=${urlEnc(mainCat)}&by=${urlEnc(sortBy)}&pg=$pg"
+                    val subCat = parts.getOrNull(1) ?: ""
+                    val genre = parts.getOrNull(2) ?: ""
+                    val sortBy = parts.getOrNull(3)?.ifBlank { "time" } ?: "time"
+                    buildString {
+                        append(apiBase)
+                        append("?t=").append(urlEnc(mainCat))
+                        if (subCat.isNotEmpty()) append("&sub=").append(urlEnc(subCat))
+                        if (genre.isNotEmpty()) append("&genre=").append(urlEnc(genre))
+                        append("&by=").append(urlEnc(sortBy))
+                        append("&pg=").append(pg)
+                    }
                 }
 
                 val raw = httpGet(queryUrl, timeoutMs = 10000)
@@ -332,6 +397,11 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
 
                 val froms = item.playFrom.split("$$$")
                 val urls = item.playUrl.split("$$$")
+                val cleanRemarks = if (item.vodScore.isNotBlank()) {
+                    item.vodRemarks.removePrefix("★${item.vodScore} · ").removePrefix("★${item.vodScore}").trim()
+                } else {
+                    item.vodRemarks
+                }
 
                 val detail = VideoDetailEntity().apply {
                     id = "hub_${item.vodId}".toMd5String()
@@ -342,7 +412,7 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
                             item.vodYear,
                             item.vodArea,
                             if (item.vodScore.isNotBlank()) "豆瓣★${item.vodScore}" else "",
-                            item.vodRemarks
+                            cleanRemarks
                         ).filter { it.isNotBlank() }.joinToString(" / "),
                         64
                     )
@@ -375,7 +445,6 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
                                 if (epUrl.isEmpty() || !epUrl.startsWith("http", ignoreCase = true)) {
                                     return@mapIndexedNotNull null
                                 }
-                                // 若分集名为空或误把超长链接当成名字，兜底成“第N集”，防止 Compose Constraints 崩溃
                                 val cleanEpName = if (rawEpName.startsWith("http", true) || rawEpName.length > 60) {
                                     "第${epIdx + 1}集"
                                 } else {
@@ -415,7 +484,6 @@ class TvboxHubEngine(context: JarSourceContext) : BaseJarSource(context) {
             }
 
             val rule = buildCurrentAdRule()
-            // 如果服务端已经代理过(/proxy/m3u8)则不再重复本地清洗，避免双重代理
             val shouldClean = rule.enabled &&
                 actualUrl.contains(".m3u8", ignoreCase = true) &&
                 !actualUrl.contains("/proxy/m3u8", ignoreCase = true)
