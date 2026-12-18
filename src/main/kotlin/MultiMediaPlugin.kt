@@ -20,8 +20,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 自建 Emby/Jellyfin + 多 CMS 资源站（量子/非凡/极速/暴风/天堂等）+ M3U8 去切片广告
- * 底层采用与 TvboxHubEngine 一致的 ioExecutor + HttpURLConnection + 主线程回调架构
+ * 自建 Emby/Jellyfin + 多 CMS 资源站（按题材合并分类）+ M3U8 去切片广告
  */
 class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
 
@@ -54,6 +53,32 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         }
         action()
     }
+
+    // 标准合并分类定义（按显示顺序排列，exactNames 优先级从高到低）
+    private data class BucketDef(
+        val key: String,
+        val title: String,
+        val exactNames: List<String>
+    )
+
+    private val bucketDefs = listOf(
+        BucketDef("movie", "电影", listOf("电影片", "电影")),
+        BucketDef("tv", "电视剧", listOf("连续剧", "电视剧", "剧集")),
+        BucketDef("anime", "动漫", listOf("动漫片", "动漫", "动画片", "番剧", "国产动漫", "日本动漫", "日韩动漫", "欧美动漫")),
+        BucketDef("variety", "综艺", listOf("综艺片", "综艺", "大陆综艺", "日韩综艺", "港台综艺", "欧美综艺")),
+        BucketDef("short", "短剧", listOf("短剧", "微短剧", "爽文短剧", "热门短剧", "反转爽剧")),
+        BucketDef("action", "动作片", listOf("动作片", "动作")),
+        BucketDef("comedy", "喜剧片", listOf("喜剧片", "喜剧")),
+        BucketDef("romance", "爱情片", listOf("爱情片", "爱情")),
+        BucketDef("scifi", "科幻片", listOf("科幻片", "科幻")),
+        BucketDef("horror", "恐怖片", listOf("恐怖片", "恐怖", "惊悚片", "惊悚")),
+        BucketDef("drama", "剧情片", listOf("剧情片", "剧情")),
+        BucketDef("doc", "纪录片", listOf("纪录片", "记录片", "纪录")),
+        BucketDef("cn_tv", "国产剧", listOf("国产剧", "大陆剧", "内地剧")),
+        BucketDef("us_tv", "欧美剧", listOf("欧美剧", "美剧")),
+        BucketDef("kr_tv", "韩剧", listOf("韩剧", "韩国剧", "日韩剧")),
+        BucketDef("jp_tv", "日剧", listOf("日剧", "日本剧", "日韩剧"))
+    )
 
     // ==================== 偏好设置 ====================
 
@@ -107,7 +132,7 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
     private val cmsSourcesPref = object : TextEditPreference(
         title = "CMS 资源站列表（MacCMS v10）",
         summary = "每行一个：名称|接口地址（#开头为注释禁用）",
-        hint = "量子|https://cj.lziapi.com/api.php/provide/vod/"
+        hint = "量子|https://lzizy2.com/api.php/provide/vod/"
     ) {
         override fun getText(): String = context.getString("cms_sources", "")
         override fun onTextChanged(text: String) {
@@ -142,7 +167,7 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
 
     private val debugLogPref = object : TextEditPreference(
         title = "最近诊断日志",
-        summary = "查看最近一次接口请求或去广告状态（排查无数据时点这里看）",
+        summary = "查看最近一次接口请求或去广告状态",
         hint = "暂无记录"
     ) {
         override fun getText(): String = context.getString("last_debug_log", "暂无记录")
@@ -152,9 +177,9 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
     init {
         id = "quguanggao_multi_media"
         name = "聚合媒体库 (Emby + 多CMS去广告)"
-        versionCode = 2
-        versionName = "1.0.1"
-        description = "支持自建 Emby/Jellyfin（含反代鉴权头）及可配置多 CMS 资源站（内置 M3U8 去切片广告）"
+        versionCode = 3
+        versionName = "1.0.2"
+        description = "支持自建 Emby/Jellyfin 及多 CMS 资源站按题材自动合并分类，内置 M3U8 去切片广告"
     }
 
     // ==================== 数据模型与配置解析 ====================
@@ -263,7 +288,7 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         onError(Exception("Not support"))
     }
 
-    // ==================== 1. 分类获取 ====================
+    // ==================== 1. 分类获取（按题材合并，精简标签） ====================
 
     override fun getClassEntities(
         requestConfigs: UrlRequest<*>.() -> Unit,
@@ -280,7 +305,10 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
                 return@execute
             }
 
-            val collected = mutableListOf<VideoClassEntity>()
+            val embyClasses = mutableListOf<VideoClassEntity>()
+            // 记录每个 CMS 源的分类名 -> type_id 映射
+            val cmsCatMaps = mutableMapOf<Int, Map<String, String>>()
+            val activeCmsIndices = mutableListOf<Int>()
             val logs = mutableListOf<String>()
             val latch = CountDownLatch(total)
             val lock = Any()
@@ -297,7 +325,7 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
                                 if (items != null) {
                                     for (i in 0 until items.length()) {
                                         val obj = items.getJSONObject(i)
-                                        collected.add(VideoClassEntity().apply {
+                                        embyClasses.add(VideoClassEntity().apply {
                                             title = "[Emby] ${obj.optString("Name")}"
                                             url = "emby://lib/${obj.optString("Id")}"
                                             weight = i
@@ -317,36 +345,28 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
                 }
             }
 
-            cmsList.forEachIndexed { srcOrder, cms ->
+            cmsList.forEach { cms ->
                 ioExecutor.execute {
-                    val baseWeight = (srcOrder + 1) * 100
                     try {
                         val reqUrl = appendQuery(cms.apiUrl, "ac=list")
                         val (raw, status) = httpGetWithStatus(reqUrl)
                         if (raw != null) {
-                            val root = JSONObject(raw)
-                            val classes = root.optJSONArray("class")
-                            synchronized(lock) {
-                                collected.add(VideoClassEntity().apply {
-                                    title = "[${cms.name}] 最新"
-                                    url = "cms://${cms.index}/all"
-                                    weight = baseWeight
-                                })
-                                if (classes != null) {
-                                    for (i in 0 until classes.length()) {
-                                        val obj = classes.getJSONObject(i)
-                                        val typeId = obj.optString("type_id")
-                                        val typeName = obj.optString("type_name")
-                                        if (typeId.isNotEmpty() && typeName.isNotEmpty()) {
-                                            collected.add(VideoClassEntity().apply {
-                                                title = "[${cms.name}] $typeName"
-                                                url = "cms://${cms.index}/$typeId"
-                                                weight = baseWeight + i + 1
-                                            })
-                                        }
+                            val classes = JSONObject(raw).optJSONArray("class")
+                            val nameToId = linkedMapOf<String, String>()
+                            if (classes != null) {
+                                for (i in 0 until classes.length()) {
+                                    val obj = classes.getJSONObject(i)
+                                    val tid = obj.optString("type_id").trim()
+                                    val tname = obj.optString("type_name").trim()
+                                    if (tid.isNotEmpty() && tname.isNotEmpty()) {
+                                        nameToId[tname] = tid
                                     }
                                 }
-                                logs.add("[${cms.name}] 分类成功(${classes?.length() ?: 0})")
+                            }
+                            synchronized(lock) {
+                                activeCmsIndices.add(cms.index)
+                                cmsCatMaps[cms.index] = nameToId
+                                logs.add("[${cms.name}] 分类成功(${nameToId.size})")
                             }
                         } else {
                             synchronized(lock) { logs.add("[${cms.name}] 分类失败: $status") }
@@ -362,17 +382,56 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
             latch.await(10, TimeUnit.SECONDS)
             context.putString("last_debug_log", "分类诊断:\n" + logs.joinToString("\n"))
 
-            if (collected.isEmpty()) {
+            val finalClasses = mutableListOf<VideoClassEntity>()
+            var weightCursor = 0
+
+            // 1) Emby 分类放最前面
+            embyClasses.forEach {
+                it.weight = weightCursor++
+                finalClasses.add(it)
+            }
+
+            // 2) CMS 合并分类：先放“最新”，再按标准题材顺序归并
+            val orderedActiveIndices = activeCmsIndices.sorted()
+            if (orderedActiveIndices.isNotEmpty()) {
+                val allTargets = orderedActiveIndices.joinToString(",") { "$it:all" }
+                finalClasses.add(VideoClassEntity().apply {
+                    title = "最新"
+                    url = "agg://all|$allTargets"
+                    weight = weightCursor++
+                })
+
+                bucketDefs.forEach { bucket ->
+                    val matchedTargets = mutableListOf<String>()
+                    orderedActiveIndices.forEach { srcIdx ->
+                        val catMap = cmsCatMaps[srcIdx] ?: return@forEach
+                        val matchedId = bucket.exactNames.firstNotNullOfOrNull { candidate ->
+                            catMap[candidate]
+                        }
+                        if (matchedId != null) {
+                            matchedTargets.add("$srcIdx:$matchedId")
+                        }
+                    }
+                    if (matchedTargets.isNotEmpty()) {
+                        finalClasses.add(VideoClassEntity().apply {
+                            title = bucket.title
+                            url = "agg://${bucket.key}|${matchedTargets.joinToString(",")}"
+                            weight = weightCursor++
+                        })
+                    }
+                }
+            }
+
+            if (finalClasses.isEmpty()) {
                 val errMsg = logs.joinToString(" | ").ifBlank { "所有源均无响应" }
                 runOnMainThread { onError(IllegalStateException(errMsg)) }
             } else {
-                val sorted = collected.sortedBy { it.weight }
-                runOnMainThread { onSuccess(sorted) }
+                runOnMainThread { onSuccess(finalClasses) }
             }
         }
     }
 
-    // ==================== 2. 分类列表（page 从 0 开始） ====================
+    // ==================== 2. 分类列表（多站并发拉取 + 穿插合并，page 从 0 开始） ====================
 
     override fun getVideoClassList(
         clazz: VideoClassEntity,
@@ -418,41 +477,94 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
                         runOnMainThread { onSuccess(BaseClassResultEntity(hasMore = hasMore, results)) }
                     }
 
-                    route.startsWith("cms://") -> {
-                        val parts = route.removePrefix("cms://").split("/", limit = 2)
-                        val srcIdx = parts.getOrNull(0)?.toIntOrNull()
-                        val typeId = parts.getOrNull(1) ?: "all"
-                        val cms = getCmsSources().firstOrNull { it.index == srcIdx }
-                            ?: throw IllegalStateException("未找到对应 CMS 源配置")
-                        val cmsPage = page.coerceAtLeast(0) + 1
-                        val query = if (typeId == "all") {
-                            "ac=videolist&pg=$cmsPage"
-                        } else {
-                            "ac=videolist&t=$typeId&pg=$cmsPage"
+                    route.startsWith("agg://") -> {
+                        // 格式：agg://action|0:6,1:6,2:7
+                        val targetSpec = route.substringAfter("|", "")
+                        val cmsMap = getCmsSources().associateBy { it.index }
+                        val targets = targetSpec.split(",").mapNotNull { pair ->
+                            val p = pair.split(":", limit = 2)
+                            val idx = p.getOrNull(0)?.toIntOrNull()
+                            val tid = p.getOrNull(1)
+                            val cms = if (idx != null) cmsMap[idx] else null
+                            if (cms != null && !tid.isNullOrBlank()) cms to tid else null
                         }
-                        val reqUrl = appendQuery(cms.apiUrl, query)
-                        val (raw, status) = httpGetWithStatus(reqUrl)
-                        if (raw == null) throw IllegalStateException("[${cms.name}] 请求失败: $status")
+                        if (targets.isEmpty()) {
+                            throw IllegalStateException("该分类下暂无可用数据源")
+                        }
 
-                        val resp = JSONObject(raw)
-                        val pageCount = resp.optInt("pagecount", cmsPage)
-                        val arr = resp.optJSONArray("list") ?: JSONArray()
-                        val results = (0 until arr.length()).mapNotNull { i ->
-                            val vod = arr.optJSONObject(i) ?: return@mapNotNull null
-                            val vodId = vod.optString("vod_id")
-                            VideoClassResultEntity().apply {
-                                title = vod.optString("vod_name")
-                                subtitle = listOf(vod.optString("type_name"), vod.optString("vod_remarks"))
-                                    .filter { it.isNotBlank() }.joinToString(" · ")
-                                cover = vod.optString("vod_pic")
-                                duration = vod.optString("vod_remarks")
-                                detailPageUrl = "cms://${cms.index}/item/$vodId"
-                                sourceId = this@MultiMediaPlugin.id
-                                sourceName = this@MultiMediaPlugin.name
+                        val cmsPage = page.coerceAtLeast(0) + 1
+                        val perSourceBuckets = Array<List<VideoClassResultEntity>>(targets.size) { emptyList() }
+                        val logs = mutableListOf<String>()
+                        val anyHasMore = AtomicBoolean(false)
+                        val latch = CountDownLatch(targets.size)
+                        val lock = Any()
+
+                        targets.forEachIndexed { pos, (cms, typeId) ->
+                            ioExecutor.execute {
+                                try {
+                                    val query = if (typeId == "all") {
+                                        "ac=videolist&pg=$cmsPage"
+                                    } else {
+                                        "ac=videolist&t=$typeId&pg=$cmsPage"
+                                    }
+                                    val reqUrl = appendQuery(cms.apiUrl, query)
+                                    val (raw, status) = httpGetWithStatus(reqUrl)
+                                    if (raw != null) {
+                                        val resp = JSONObject(raw)
+                                        val pageCount = resp.optInt("pagecount", cmsPage)
+                                        val arr = resp.optJSONArray("list") ?: JSONArray()
+                                        if (cmsPage < pageCount && arr.length() > 0) anyHasMore.set(true)
+
+                                        val items = (0 until arr.length()).mapNotNull { i ->
+                                            val vod = arr.optJSONObject(i) ?: return@mapNotNull null
+                                            val vodId = vod.optString("vod_id")
+                                            VideoClassResultEntity().apply {
+                                                title = vod.optString("vod_name")
+                                                subtitle = listOf(
+                                                    cms.name,
+                                                    vod.optString("vod_remarks"),
+                                                    vod.optString("type_name")
+                                                ).filter { it.isNotBlank() }.joinToString(" · ")
+                                                cover = vod.optString("vod_pic")
+                                                duration = vod.optString("vod_remarks")
+                                                detailPageUrl = "cms://${cms.index}/item/$vodId"
+                                                sourceId = this@MultiMediaPlugin.id
+                                                sourceName = this@MultiMediaPlugin.name
+                                            }
+                                        }
+                                        perSourceBuckets[pos] = items
+                                        synchronized(lock) { logs.add("[${cms.name}] ${items.size}条") }
+                                    } else {
+                                        synchronized(lock) { logs.add("[${cms.name}] 失败:$status") }
+                                    }
+                                } catch (e: Exception) {
+                                    synchronized(lock) { logs.add("[${cms.name}] 异常:${e.message}") }
+                                } finally {
+                                    latch.countDown()
+                                }
                             }
                         }
-                        val hasMore = cmsPage < pageCount && results.isNotEmpty()
-                        runOnMainThread { onSuccess(BaseClassResultEntity(hasMore = hasMore, results)) }
+
+                        latch.await(10, TimeUnit.SECONDS)
+                        context.putString("last_debug_log", "分类[${clazz.title}]第${cmsPage}页:\n" + logs.joinToString("\n"))
+
+                        // 按站点轮流穿插合并，保证多个站点都靠前展示
+                        val interleaved = mutableListOf<VideoClassResultEntity>()
+                        val maxLen = perSourceBuckets.maxOfOrNull { it.size } ?: 0
+                        for (i in 0 until maxLen) {
+                            for (bucket in perSourceBuckets) {
+                                if (i < bucket.size) {
+                                    interleaved.add(bucket[i])
+                                }
+                            }
+                        }
+
+                        if (interleaved.isEmpty() && page == 0) {
+                            throw IllegalStateException("该分类暂无数据: " + logs.joinToString(" | "))
+                        }
+                        runOnMainThread {
+                            onSuccess(BaseClassResultEntity(hasMore = anyHasMore.get(), interleaved))
+                        }
                     }
 
                     else -> throw IllegalArgumentException("未知分类路由: $route")
