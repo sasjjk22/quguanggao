@@ -1,6 +1,3 @@
-import com.jason.network.OkHttpClientUtil
-import com.jason.network.cache.CacheMode
-import com.jason.network.cache.CacheValidDuration
 import com.jason.network.request.UrlRequest
 import com.jason.searcher.base.BaseJarSource
 import com.jason.searcher.entities.*
@@ -11,27 +8,54 @@ import com.jason.searcher.utils.JarSourceContext
 import com.jason.searcher.utils.toMd5String
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 自建 Emby/Jellyfin + 多 CMS 资源站（量子/光速/极速等）+ M3U8 去切片广告 聚合插件
- * 打包命令：./gradlew jar（Windows 使用 gradlew.bat jar）
- * 输出目录：build/libs/xxx_Dex_4K_Aligned.jar
+ * 自建 Emby/Jellyfin + 多 CMS 资源站（量子/非凡/极速/暴风/天堂等）+ M3U8 去切片广告
+ * 底层采用与 TvboxHubEngine 一致的 ioExecutor + HttpURLConnection + 主线程回调架构
  */
 class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
 
-    private val defaultUa =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    companion object {
+        private const val DEFAULT_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+    }
 
     private val defaultIcon =
         "data:image/webp;base64,UklGRnoHAABXRUJQVlA4IG4HAACwLACdASrIAMgAPqFOoUwmJKOiJ9RJEMAUCU3cLgkChM4sewrCL37lD+hfFHR0o69Zfnac1+kfYI/U3pT+YT9vfWY9Ln+e9QD/M/5XrRvQA6Vj9y/3H9pHVEPcwnuzPJXyjPzlg2PMd8X+F33JIUc+XznSBQtqUewIBzPpDwe9vsc8VuMfDgNNjHT8e7Nw6X3xSTtTUvZS6v8lvAH8hU5dQrqEW1fQM3HnN9GV5l2h/JzSvkJAG/ecwSxUBi2vsdEV4j3zBtSp7F/otnNzCOyvV+TsX+0inFxbP7WNHvvps+y/uVZc/ppey1Jjh08g/cMmMqzbtY+atA75IbimHfPartibEUtwf7mbD00yuvNw3he3BtkRSa6aHockTmt2wq7LJG3SaobZsjdmg/yjWWZ3ZUyp/HypxmavDxNiPxldjqShDp5rZ6mk6mbL+h5jXggmaat4i1Y+n/H3oU8AIRx3+m0Kdnyj2B8rix/yEkAA/v6IwNM/6gk1onOE8C1ZJi4ucLYVmBRmhQe+TB46DO9NJLxvCSkp7tcNSPhZo9PWp3qURj+pMUznWycVqT07Yu9wwuzQKn6ivEdJg0fnd7AZfB8TnlzE0/mkaqsFTqXDwxtoxZjwcOZ0e/7lfVJyUJh8T7HKa9gAf+rsW9GHXm8flOe80TsgzYc+T4DK/DDxLYKszM2vqgkLDyux7/QLudNWgZfNPfgHYwYZVqCedhO5VyoA23zb/ziZ2c5hwW1ds0TbPr7L5ePpvo//mKrBBF0fpRyfNmx9qPzHbDcwHMFjlpBH7WAKozUAdZVX/K5TVdpoAj9TPlkmXFP7Jf/PtvygCT7t0ECP/DL09L8TYzBZZtXWWijE2XgBHzDGsU1+ks+QuaFCTCkgZCYxDYL7HUQ+015k/lfzTsoOD9g5Sv46a3ABWN2iVP/jvYiB/BNhyF+OMrAhqFDN8ai8pcsJhxEANCKmzD8FoP+d93S6qPBi5uNpkIROplR/AusmFB40Fke2a1grMPL7PmInFK6g2HGf9Zsnyd9doSq/qfB1cPQDYaUmcWtW81V+1j0KFyd60cWk6nW0URgach0rXeqZwHS1TBYjUXi8Ojkx9ZHau44oKlHcWxgugzETp4Ktksbs1LsJ7WwrZ5LfqY2UWXBooU6VNAJzIEZizA73ISGGQpdPL2gwxoVRYJ8lk84GKPII80xOIGsdbbSJVZIfoAWmzIe8M4FQWQhGSMzu/5BDxQ5XPGSTC2fX2aL7FiLi4NyHIvmRJSGk0/0gZJj2V/kyQTWahlTSPXQr7eLcmWb+1HAc2ICVQvC8EtpPMrUum5RpsgXLBdVMN8X7H1nMjkjIjOJ3GsxJ7u8v5BJlvab/yhNCEqbWyskYxP76ZZd9a4CJYc4LoEtulqhtTFVfr4lVjPqfdT/zT66MUHLi8LlHdZA3nopxE7DPOniEd2ifIyndc4BHQ/m7a8UY9rSFTrgIOQQWilliTZLsrjPup57CmHKLQv812X8+M+DzgjOgX9CjWRhtP66tCCKQ1inoymxSZpc3AbquK7OsErDJSiNcnuie+iPoNJ2O0fvv1/orJwE1EGJRUlHsBkn4OpNFY3vbIE81fyYISwsr8TCD/xRoeC2QmXLOUHcvdHz05oXWMDX1r8d+VToIEqchXolai7oEE3R3uw7UtE8+mg5iEGoESe60rPMrEevQXZ2w3Q83FPIRW6tCTpkCjfqXmC7VkjFCtIdvFahr/SUktz/TW65fvN0MzaE+7aVwMKlXg/E7Y+aCHqnkfLdrBKQ+hCTzqCFz/Fo+KmQXByGC9L7e4rAymX9rHn2WvpG+WSL+AjwLfqIsIA4wrKVMidwXeGbCLko8JtObvU4tx2ealP7J9qNASg0naL4wHXDkLrVucLRuX8KszzpYvBQ+fx3qFVVpG8AB23XeyDF/i/wiC8xwQNDyoUg9eXSOAekOlhrv3NmB96O9xcHT8YpWqSkOtqs+jZvHuZbB24MP51vTQwwLH3w5pHFtBiA+pJ5oRNBGJhaGWN1ADJwkMPWdWFiX7MKYspnh6uB0jxhF8XYbZ25IEcRSzUBOkSMwk8FbKBpJNFou2Iknbb6LWMSeY9PzCSkR7OBniou9gkMcjOUKdb2cVG05n450GB7aFYkqJg0g8GO5t9Zz2wbwffjqqVSBpPmi+X3aRRraYMCGJWd3f2EU9teHciNEq/o4WsotoZFjzClIc5RoaV+WAbjWHlpwmNuTCwAOsEnnkPb6n35VVVd/zLjnL/5x3262d2zhbBvr8F9mpe1OISP0tFkgxUjNhuf2ilIFMcd5dIaTAy38l6sF2SwQsDsb3tFJAgvwnYcJ16nXgNFdxRIavvYTb9BeEAzr6wMSm4nkH5IEPkqdAc6uqB5vtMyAKg1zGe36VYcRs21/gw/du7VOpp1M5lEiFvtkPUTej+LoukfJoBFw8w9uQOuEV+TpSXRETnzWf4Gej0L4kEf4zH/Lg6PO3oUXyBfn5m0hgXerjNFxISS/aU2enUtdOOeNZeSgTCDUMAAAAAAAAAA="
 
-    private val playExecutor = Executors.newCachedThreadPool()
+    private val ioExecutor = Executors.newCachedThreadPool()
 
-    // ==================== 偏好设置定义 ====================
+    private val mainHandlerObj: Any? by lazy {
+        runCatching {
+            val looperCls = Class.forName("android.os.Looper")
+            val mainLooper = looperCls.getMethod("getMainLooper").invoke(null)
+            Class.forName("android.os.Handler").getConstructor(looperCls).newInstance(mainLooper)
+        }.getOrNull()
+    }
+
+    private fun runOnMainThread(action: () -> Unit) {
+        val handler = mainHandlerObj
+        if (handler != null) {
+            val ok = runCatching {
+                handler.javaClass.getMethod("post", Runnable::class.java).invoke(handler, Runnable { action() })
+                true
+            }.getOrDefault(false)
+            if (ok) return
+        }
+        action()
+    }
+
+    // ==================== 偏好设置 ====================
 
     private val embyServerPref = object : TextEditPreference(
         title = "Emby / Jellyfin 地址",
@@ -42,6 +66,7 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         override fun onTextChanged(text: String) {
             context.putString("emby_server", text.trim().trimEnd('/'))
             refreshUserViews()
+            context.showToast("Emby 地址已保存")
         }
     }
 
@@ -53,6 +78,7 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         override fun getText(): String = context.getString("emby_api_key", "")
         override fun onTextChanged(text: String) {
             context.putString("emby_api_key", text.trim())
+            context.showToast("API Key 已保存")
         }
     }
 
@@ -81,34 +107,57 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
     private val cmsSourcesPref = object : TextEditPreference(
         title = "CMS 资源站列表（MacCMS v10）",
         summary = "每行一个：名称|接口地址（#开头为注释禁用）",
-        hint = "量子|https://.../api.php/provide/vod/\n光速|https://.../api.php/provide/vod/\n极速|https://.../api.php/provide/vod/"
+        hint = "量子|https://cj.lziapi.com/api.php/provide/vod/"
     ) {
         override fun getText(): String = context.getString("cms_sources", "")
         override fun onTextChanged(text: String) {
             context.putString("cms_sources", text.trim())
+            context.showToast("资源站列表已保存")
         }
     }
 
     private val adBlockPref = object : TextEditPreference(
-        title = "CMS 去切片广告设置",
-        summary = "填 1 开启（默认剔除≤45秒广告段），填 0 关闭；也可直接填最大广告秒数如 60",
+        title = "手机本地 M3U8 去广告（1=开启 / 0=关闭）",
+        summary = "1：自动剔除≤45秒插播广告；0：原地址直出；也可直接填最大秒数如 60",
         hint = "1"
     ) {
         override fun getText(): String = context.getString("ad_block_mode", "1")
         override fun onTextChanged(text: String) {
             context.putString("ad_block_mode", text.trim())
+            context.showToast(if (text.trim() == "0") "已关闭去广告" else "已开启本地去广告")
         }
+    }
+
+    private val customRegexPref = object : TextEditPreference(
+        title = "自定义广告黑名单正则",
+        summary = "多条正则用英文逗号或换行分隔，匹配切片 URL 时自动剔除",
+        hint = "例如: ad-cdn\\.example\\.com, /promo/"
+    ) {
+        override fun getText(): String = context.getString("ad_custom_regex", "")
+        override fun onTextChanged(text: String) {
+            context.putString("ad_custom_regex", text.trim())
+            context.showToast("规则已保存")
+        }
+    }
+
+    private val debugLogPref = object : TextEditPreference(
+        title = "最近诊断日志",
+        summary = "查看最近一次接口请求或去广告状态（排查无数据时点这里看）",
+        hint = "暂无记录"
+    ) {
+        override fun getText(): String = context.getString("last_debug_log", "暂无记录")
+        override fun onTextChanged(text: String) {}
     }
 
     init {
         id = "quguanggao_multi_media"
         name = "聚合媒体库 (Emby + 多CMS去广告)"
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         description = "支持自建 Emby/Jellyfin（含反代鉴权头）及可配置多 CMS 资源站（内置 M3U8 去切片广告）"
     }
 
-    // ==================== 内部数据模型与配置解析 ====================
+    // ==================== 数据模型与配置解析 ====================
 
     private data class CmsSource(
         val index: Int,
@@ -142,7 +191,7 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
     }
 
     private fun buildEmbyHeaders(): HashMap<String, String> {
-        val headers = hashMapOf("User-Agent" to defaultUa)
+        val headers = hashMapOf("User-Agent" to DEFAULT_UA)
         val key = embyApiKeyPref.getText()
         if (key.isNotEmpty()) {
             headers["Authorization"] = """MediaBrowser Token="$key""""
@@ -166,13 +215,25 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         }
         val customSec = cfg.toDoubleOrNull()
         val maxSec = if (customSec != null && customSec > 1.0) customSec else 45.0
+        val defaultRegex = listOf(
+            Regex("""(?i)/(ad|ads|guanggao|promo|advert)/"""),
+            Regex("""(?i)(^|/)(ad|ads|guanggao|zzad)[_-]?\d*\.(ts|jpg|png)""")
+        )
+        val extraRegex = customRegexPref.getText()
+            .split(",", "\n", ";")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .mapNotNull { runCatching { Regex(it) }.getOrNull() }
         return AdBlockRule(
             enabled = true,
-            maxAdGroupDurationSec = maxSec
+            urlBlacklistRegex = defaultRegex + extraRegex,
+            enableDiscontinuityFilter = true,
+            maxAdGroupDurationSec = maxSec,
+            aggressiveDiscontinuityDrop = false
         )
     }
 
-    // ==================== 基础能力声明 ====================
+    // ==================== 基础能力 ====================
 
     override fun isSupportClass(): Boolean = true
     override fun isSupportSearch(): Boolean = true
@@ -183,16 +244,16 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         return if (server.isNotEmpty()) "$server/web/favicon.png" else defaultIcon
     }
 
-    override fun getPreferences(): List<BasePreference> {
-        return listOf(
-            embyServerPref,
-            embyApiKeyPref,
-            embyUserIdPref,
-            embyHeadersPref,
-            cmsSourcesPref,
-            adBlockPref
-        )
-    }
+    override fun getPreferences(): List<BasePreference> = listOf(
+        embyServerPref,
+        embyApiKeyPref,
+        embyUserIdPref,
+        embyHeadersPref,
+        cmsSourcesPref,
+        adBlockPref,
+        customRegexPref,
+        debugLogPref
+    )
 
     override fun getHomeRecommends(
         requestConfigs: UrlRequest<*>.() -> Unit,
@@ -209,42 +270,28 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         onError: (Throwable) -> Unit,
         onSuccess: (List<VideoClassEntity>) -> Unit
     ) {
-        val cmsList = getCmsSources()
-        val hasEmby = embyServerPref.getText().isNotEmpty() && embyApiKeyPref.getText().isNotEmpty()
-        val total = (if (hasEmby) 1 else 0) + cmsList.size
+        ioExecutor.execute {
+            val cmsList = getCmsSources()
+            val hasEmby = embyServerPref.getText().isNotEmpty() && embyApiKeyPref.getText().isNotEmpty()
+            val total = (if (hasEmby) 1 else 0) + cmsList.size
 
-        if (total == 0) {
-            onError(IllegalStateException("请先在插件设置中配置 Emby/Jellyfin 或 CMS 资源站"))
-            return
-        }
-
-        val collected = mutableListOf<VideoClassEntity>()
-        val remaining = AtomicInteger(total)
-        val lock = Any()
-
-        val finishOne = {
-            if (remaining.decrementAndGet() == 0) {
-                if (collected.isEmpty()) {
-                    onError(IllegalStateException("所有数据源分类拉取失败，请检查配置与网络"))
-                } else {
-                    onSuccess(collected.sortedBy { it.weight })
-                }
+            if (total == 0) {
+                runOnMainThread { onError(IllegalStateException("请先在插件设置中配置 Emby 或 CMS 资源站")) }
+                return@execute
             }
-        }
 
-        if (hasEmby) {
-            resolveEmbyUserId(requestConfigs, onError = { finishOne() }) { uid ->
-                val server = embyServerPref.getText()
-                val headers = buildEmbyHeaders()
-                OkHttpClientUtil.enqueue<String> {
-                    url("$server/Users/$uid/Views")
-                    headers.forEach { (k, v) -> header(k, v) }
-                    apply(requestConfigs)
-                    setCacheMode(CacheMode.NETWORK_ELSE_CACHE)
-                    setCacheValidDuration(CacheValidDuration.FOREVER)
-                    onError { finishOne() }
-                    onSuccess { raw ->
-                        try {
+            val collected = mutableListOf<VideoClassEntity>()
+            val logs = mutableListOf<String>()
+            val latch = CountDownLatch(total)
+            val lock = Any()
+
+            if (hasEmby) {
+                ioExecutor.execute {
+                    try {
+                        val uid = resolveEmbyUserIdSync()
+                        val server = embyServerPref.getText()
+                        val (raw, status) = httpGetWithStatus("$server/Users/$uid/Views", buildEmbyHeaders())
+                        if (raw != null) {
                             val items = JSONObject(raw).optJSONArray("Items")
                             synchronized(lock) {
                                 if (items != null) {
@@ -257,59 +304,70 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
                                         })
                                     }
                                 }
+                                logs.add("[Emby] 分类成功(${items?.length() ?: 0})")
                             }
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        } finally {
-                            finishOne()
-                        }
-                    }
-                }
-            }
-        }
-
-        cmsList.forEachIndexed { srcOrder, cms ->
-            val baseWeight = (srcOrder + 1) * 100
-            synchronized(lock) {
-                collected.add(VideoClassEntity().apply {
-                    title = "[${cms.name}] 最新"
-                    url = "cms://${cms.index}/all"
-                    weight = baseWeight
-                })
-            }
-
-            OkHttpClientUtil.enqueue<String> {
-                url(appendQuery(cms.apiUrl, "ac=list"))
-                header("User-Agent", defaultUa)
-                apply(requestConfigs)
-                setCacheMode(CacheMode.NETWORK_ELSE_CACHE)
-                setCacheValidDuration(CacheValidDuration.FOREVER)
-                onError { finishOne() }
-                onSuccess { raw ->
-                    try {
-                        val classes = JSONObject(raw).optJSONArray("class")
-                        synchronized(lock) {
-                            if (classes != null) {
-                                for (i in 0 until classes.length()) {
-                                    val obj = classes.getJSONObject(i)
-                                    val typeId = obj.optString("type_id")
-                                    val typeName = obj.optString("type_name")
-                                    if (typeId.isNotEmpty() && typeName.isNotEmpty()) {
-                                        collected.add(VideoClassEntity().apply {
-                                            title = "[${cms.name}] $typeName"
-                                            url = "cms://${cms.index}/$typeId"
-                                            weight = baseWeight + i + 1
-                                        })
-                                    }
-                                }
-                            }
+                        } else {
+                            synchronized(lock) { logs.add("[Emby] 分类失败: $status") }
                         }
                     } catch (e: Exception) {
-                        e.printStackTrace()
+                        synchronized(lock) { logs.add("[Emby] 异常: ${e.message}") }
                     } finally {
-                        finishOne()
+                        latch.countDown()
                     }
                 }
+            }
+
+            cmsList.forEachIndexed { srcOrder, cms ->
+                ioExecutor.execute {
+                    val baseWeight = (srcOrder + 1) * 100
+                    try {
+                        val reqUrl = appendQuery(cms.apiUrl, "ac=list")
+                        val (raw, status) = httpGetWithStatus(reqUrl)
+                        if (raw != null) {
+                            val root = JSONObject(raw)
+                            val classes = root.optJSONArray("class")
+                            synchronized(lock) {
+                                collected.add(VideoClassEntity().apply {
+                                    title = "[${cms.name}] 最新"
+                                    url = "cms://${cms.index}/all"
+                                    weight = baseWeight
+                                })
+                                if (classes != null) {
+                                    for (i in 0 until classes.length()) {
+                                        val obj = classes.getJSONObject(i)
+                                        val typeId = obj.optString("type_id")
+                                        val typeName = obj.optString("type_name")
+                                        if (typeId.isNotEmpty() && typeName.isNotEmpty()) {
+                                            collected.add(VideoClassEntity().apply {
+                                                title = "[${cms.name}] $typeName"
+                                                url = "cms://${cms.index}/$typeId"
+                                                weight = baseWeight + i + 1
+                                            })
+                                        }
+                                    }
+                                }
+                                logs.add("[${cms.name}] 分类成功(${classes?.length() ?: 0})")
+                            }
+                        } else {
+                            synchronized(lock) { logs.add("[${cms.name}] 分类失败: $status") }
+                        }
+                    } catch (e: Exception) {
+                        synchronized(lock) { logs.add("[${cms.name}] 解析异常: ${e.message}") }
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+
+            latch.await(10, TimeUnit.SECONDS)
+            context.putString("last_debug_log", "分类诊断:\n" + logs.joinToString("\n"))
+
+            if (collected.isEmpty()) {
+                val errMsg = logs.joinToString(" | ").ifBlank { "所有源均无响应" }
+                runOnMainThread { onError(IllegalStateException(errMsg)) }
+            } else {
+                val sorted = collected.sortedBy { it.weight }
+                runOnMainThread { onSuccess(sorted) }
             }
         }
     }
@@ -323,112 +381,86 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         onError: (Throwable) -> Unit,
         onSuccess: (BaseClassResultEntity) -> Unit
     ) {
-        val route = clazz.url
-        when {
-            route.startsWith("emby://lib/") -> {
-                val parentId = route.removePrefix("emby://lib/")
-                val limit = 24
-                val startIndex = page.coerceAtLeast(0) * limit
-                resolveEmbyUserId(requestConfigs, onError) { uid ->
-                    val server = embyServerPref.getText()
-                    val apiUrl = "$server/Items?UserId=$uid&ParentId=$parentId" +
-                        "&Recursive=true&IncludeItemTypes=Movie,Series" +
-                        "&StartIndex=$startIndex&Limit=$limit" +
-                        "&SortBy=DateCreated&SortOrder=Descending&Fields=Overview,RunTimeTicks"
-                    val headers = buildEmbyHeaders()
-                    OkHttpClientUtil.enqueue<String> {
-                        url(apiUrl)
-                        headers.forEach { (k, v) -> header(k, v) }
-                        apply(requestConfigs)
-                        setCacheMode(CacheMode.NETWORK_ELSE_CACHE)
-                        setCacheKey((apiUrl + page).toMd5String())
-                        setCacheValidDuration(CacheValidDuration.FOREVER)
-                        onError { onError(it) }
-                        onSuccess { raw ->
-                            try {
-                                val resp = JSONObject(raw)
-                                val totalCount = resp.optInt("TotalRecordCount", 0)
-                                val items = resp.optJSONArray("Items") ?: JSONArray()
-                                val list = buildList {
-                                    for (i in 0 until items.length()) {
-                                        val item = items.getJSONObject(i)
-                                        val itemId = item.optString("Id")
-                                        add(VideoClassResultEntity().apply {
-                                            title = item.optString("Name")
-                                            subtitle = buildEmbySubtitle(item)
-                                            cover = "$server/Items/$itemId/Images/Primary"
-                                            duration = formatRuntimeTicks(item.optLong("RunTimeTicks", 0L))
-                                            detailPageUrl = "emby://item/$itemId"
-                                            sourceId = this@MultiMediaPlugin.id
-                                            sourceName = this@MultiMediaPlugin.name
-                                        })
-                                    }
-                                }
-                                onSuccess(BaseClassResultEntity(hasMore = (startIndex + items.length()) < totalCount, list))
-                            } catch (e: Exception) {
-                                onError(e)
+        ioExecutor.execute {
+            runCatching {
+                val route = clazz.url
+                when {
+                    route.startsWith("emby://lib/") -> {
+                        val parentId = route.removePrefix("emby://lib/")
+                        val uid = resolveEmbyUserIdSync()
+                        val server = embyServerPref.getText()
+                        val limit = 24
+                        val startIndex = page.coerceAtLeast(0) * limit
+                        val apiUrl = "$server/Items?UserId=$uid&ParentId=$parentId" +
+                            "&Recursive=true&IncludeItemTypes=Movie,Series" +
+                            "&StartIndex=$startIndex&Limit=$limit" +
+                            "&SortBy=DateCreated&SortOrder=Descending&Fields=Overview,RunTimeTicks"
+                        val (raw, status) = httpGetWithStatus(apiUrl, buildEmbyHeaders())
+                        if (raw == null) throw IllegalStateException("Emby 列表请求失败: $status")
+
+                        val resp = JSONObject(raw)
+                        val totalCount = resp.optInt("TotalRecordCount", 0)
+                        val items = resp.optJSONArray("Items") ?: JSONArray()
+                        val results = (0 until items.length()).mapNotNull { i ->
+                            val item = items.optJSONObject(i) ?: return@mapNotNull null
+                            val itemId = item.optString("Id")
+                            VideoClassResultEntity().apply {
+                                title = item.optString("Name")
+                                subtitle = buildEmbySubtitle(item)
+                                cover = "$server/Items/$itemId/Images/Primary"
+                                duration = formatRuntimeTicks(item.optLong("RunTimeTicks", 0L))
+                                detailPageUrl = "emby://item/$itemId"
+                                sourceId = this@MultiMediaPlugin.id
+                                sourceName = this@MultiMediaPlugin.name
                             }
                         }
+                        val hasMore = (startIndex + items.length()) < totalCount && results.isNotEmpty()
+                        runOnMainThread { onSuccess(BaseClassResultEntity(hasMore = hasMore, results)) }
                     }
-                }
-            }
 
-            route.startsWith("cms://") -> {
-                val parts = route.removePrefix("cms://").split("/", limit = 2)
-                val srcIdx = parts.getOrNull(0)?.toIntOrNull()
-                val typeId = parts.getOrNull(1) ?: "all"
-                val cms = getCmsSources().firstOrNull { it.index == srcIdx }
-                if (cms == null) {
-                    onError(IllegalStateException("未找到对应 CMS 资源站配置"))
-                    return
-                }
-                val cmsPage = page.coerceAtLeast(0) + 1
-                val query = if (typeId == "all") {
-                    "ac=videolist&pg=$cmsPage"
-                } else {
-                    "ac=videolist&t=$typeId&pg=$cmsPage"
-                }
-                val reqUrl = appendQuery(cms.apiUrl, query)
-                OkHttpClientUtil.enqueue<String> {
-                    url(reqUrl)
-                    header("User-Agent", defaultUa)
-                    apply(requestConfigs)
-                    setCacheMode(CacheMode.NETWORK_ELSE_CACHE)
-                    setCacheKey(reqUrl.toMd5String())
-                    setCacheValidDuration(CacheValidDuration.FOREVER)
-                    onError { onError(it) }
-                    onSuccess { raw ->
-                        try {
-                            val resp = JSONObject(raw)
-                            val pageCount = resp.optInt("pagecount", 1)
-                            val arr = resp.optJSONArray("list") ?: JSONArray()
-                            val list = buildList {
-                                for (i in 0 until arr.length()) {
-                                    val vod = arr.getJSONObject(i)
-                                    val vodId = vod.optString("vod_id")
-                                    add(VideoClassResultEntity().apply {
-                                        title = vod.optString("vod_name")
-                                        subtitle = listOf(
-                                            vod.optString("type_name"),
-                                            vod.optString("vod_remarks")
-                                        ).filter { it.isNotEmpty() }.joinToString(" · ")
-                                        cover = vod.optString("vod_pic")
-                                        duration = vod.optString("vod_remarks")
-                                        detailPageUrl = "cms://${cms.index}/item/$vodId"
-                                        sourceId = this@MultiMediaPlugin.id
-                                        sourceName = this@MultiMediaPlugin.name
-                                    })
-                                }
-                            }
-                            onSuccess(BaseClassResultEntity(hasMore = cmsPage < pageCount, list))
-                        } catch (e: Exception) {
-                            onError(e)
+                    route.startsWith("cms://") -> {
+                        val parts = route.removePrefix("cms://").split("/", limit = 2)
+                        val srcIdx = parts.getOrNull(0)?.toIntOrNull()
+                        val typeId = parts.getOrNull(1) ?: "all"
+                        val cms = getCmsSources().firstOrNull { it.index == srcIdx }
+                            ?: throw IllegalStateException("未找到对应 CMS 源配置")
+                        val cmsPage = page.coerceAtLeast(0) + 1
+                        val query = if (typeId == "all") {
+                            "ac=videolist&pg=$cmsPage"
+                        } else {
+                            "ac=videolist&t=$typeId&pg=$cmsPage"
                         }
-                    }
-                }
-            }
+                        val reqUrl = appendQuery(cms.apiUrl, query)
+                        val (raw, status) = httpGetWithStatus(reqUrl)
+                        if (raw == null) throw IllegalStateException("[${cms.name}] 请求失败: $status")
 
-            else -> onError(IllegalArgumentException("未知分类路由: $route"))
+                        val resp = JSONObject(raw)
+                        val pageCount = resp.optInt("pagecount", cmsPage)
+                        val arr = resp.optJSONArray("list") ?: JSONArray()
+                        val results = (0 until arr.length()).mapNotNull { i ->
+                            val vod = arr.optJSONObject(i) ?: return@mapNotNull null
+                            val vodId = vod.optString("vod_id")
+                            VideoClassResultEntity().apply {
+                                title = vod.optString("vod_name")
+                                subtitle = listOf(vod.optString("type_name"), vod.optString("vod_remarks"))
+                                    .filter { it.isNotBlank() }.joinToString(" · ")
+                                cover = vod.optString("vod_pic")
+                                duration = vod.optString("vod_remarks")
+                                detailPageUrl = "cms://${cms.index}/item/$vodId"
+                                sourceId = this@MultiMediaPlugin.id
+                                sourceName = this@MultiMediaPlugin.name
+                            }
+                        }
+                        val hasMore = cmsPage < pageCount && results.isNotEmpty()
+                        runOnMainThread { onSuccess(BaseClassResultEntity(hasMore = hasMore, results)) }
+                    }
+
+                    else -> throw IllegalArgumentException("未知分类路由: $route")
+                }
+            }.onFailure { err ->
+                context.putString("last_debug_log", "列表报错: ${err.message}")
+                runOnMainThread { onError(err) }
+            }
         }
     }
 
@@ -441,50 +473,43 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         onError: (Throwable) -> Unit,
         onSuccess: (BaseSearchResultEntity) -> Unit
     ) {
-        val cmsList = getCmsSources()
-        val hasEmby = embyServerPref.getText().isNotEmpty() && embyApiKeyPref.getText().isNotEmpty()
-        val total = (if (hasEmby) 1 else 0) + cmsList.size
+        ioExecutor.execute {
+            val cmsList = getCmsSources()
+            val hasEmby = embyServerPref.getText().isNotEmpty() && embyApiKeyPref.getText().isNotEmpty()
+            val total = (if (hasEmby) 1 else 0) + cmsList.size
 
-        if (total == 0) {
-            onError(IllegalStateException("请先在插件设置中配置数据源"))
-            return
-        }
-
-        val encoded = URLEncoder.encode(keywords, "UTF-8")
-        val collected = mutableListOf<VideoSearchResultEntity>()
-        val anyHasMore = AtomicBoolean(false)
-        val remaining = AtomicInteger(total)
-        val lock = Any()
-
-        val finishOne = {
-            if (remaining.decrementAndGet() == 0) {
-                onSuccess(BaseSearchResultEntity(hasMore = anyHasMore.get(), value = collected))
+            if (total == 0) {
+                runOnMainThread { onError(IllegalStateException("请先在插件设置中配置数据源")) }
+                return@execute
             }
-        }
 
-        if (hasEmby) {
-            val limit = 20
-            val startIndex = (page - 1).coerceAtLeast(0) * limit
-            resolveEmbyUserId(requestConfigs, onError = { finishOne() }) { uid ->
-                val server = embyServerPref.getText()
-                val apiUrl = "$server/Items?UserId=$uid&SearchTerm=$encoded" +
-                    "&Recursive=true&IncludeItemTypes=Movie,Series" +
-                    "&StartIndex=$startIndex&Limit=$limit&Fields=Overview,RunTimeTicks"
-                val headers = buildEmbyHeaders()
-                OkHttpClientUtil.enqueue<String> {
-                    url(apiUrl)
-                    headers.forEach { (k, v) -> header(k, v) }
-                    apply(requestConfigs)
-                    onError { finishOne() }
-                    onSuccess { raw ->
-                        try {
+            val pg = if (page <= 0) 1 else page
+            val encoded = URLEncoder.encode(keywords, "UTF-8")
+            val collected = mutableListOf<VideoSearchResultEntity>()
+            val logs = mutableListOf<String>()
+            val anyHasMore = AtomicBoolean(false)
+            val latch = CountDownLatch(total)
+            val lock = Any()
+
+            if (hasEmby) {
+                ioExecutor.execute {
+                    try {
+                        val uid = resolveEmbyUserIdSync()
+                        val server = embyServerPref.getText()
+                        val limit = 20
+                        val startIndex = (pg - 1) * limit
+                        val apiUrl = "$server/Items?UserId=$uid&SearchTerm=$encoded" +
+                            "&Recursive=true&IncludeItemTypes=Movie,Series" +
+                            "&StartIndex=$startIndex&Limit=$limit&Fields=Overview,RunTimeTicks"
+                        val (raw, status) = httpGetWithStatus(apiUrl, buildEmbyHeaders())
+                        if (raw != null) {
                             val resp = JSONObject(raw)
                             val totalCount = resp.optInt("TotalRecordCount", 0)
                             val items = resp.optJSONArray("Items") ?: JSONArray()
                             if (startIndex + items.length() < totalCount) anyHasMore.set(true)
                             synchronized(lock) {
                                 for (i in 0 until items.length()) {
-                                    val item = items.getJSONObject(i)
+                                    val item = items.optJSONObject(i) ?: continue
                                     val itemId = item.optString("Id")
                                     collected.add(VideoSearchResultEntity().apply {
                                         title = "[Emby] ${item.optString("Name")}"
@@ -496,55 +521,64 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
                                         sourceName = this@MultiMediaPlugin.name
                                     })
                                 }
+                                logs.add("[Emby] 命中${items.length()}条")
                             }
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        } finally {
-                            finishOne()
+                        } else {
+                            synchronized(lock) { logs.add("[Emby] 失败: $status") }
                         }
+                    } catch (e: Exception) {
+                        synchronized(lock) { logs.add("[Emby] 异常: ${e.message}") }
+                    } finally {
+                        latch.countDown()
                     }
                 }
             }
-        }
 
-        cmsList.forEach { cms ->
-            val reqUrl = appendQuery(cms.apiUrl, "ac=videolist&wd=$encoded&pg=$page")
-            OkHttpClientUtil.enqueue<String> {
-                url(reqUrl)
-                header("User-Agent", defaultUa)
-                apply(requestConfigs)
-                onError { finishOne() }
-                onSuccess { raw ->
+            cmsList.forEach { cms ->
+                ioExecutor.execute {
                     try {
-                        val resp = JSONObject(raw)
-                        val pageCount = resp.optInt("pagecount", 1)
-                        if (page < pageCount) anyHasMore.set(true)
-                        val arr = resp.optJSONArray("list") ?: JSONArray()
-                        synchronized(lock) {
-                            for (i in 0 until arr.length()) {
-                                val vod = arr.getJSONObject(i)
-                                val vodId = vod.optString("vod_id")
-                                collected.add(VideoSearchResultEntity().apply {
-                                    title = "[${cms.name}] ${vod.optString("vod_name")}"
-                                    subtitle = listOf(
-                                        vod.optString("type_name"),
-                                        vod.optString("vod_remarks"),
-                                        vod.optString("vod_year")
-                                    ).filter { it.isNotEmpty() }.joinToString(" / ")
-                                    cover = vod.optString("vod_pic")
-                                    duration = vod.optString("vod_remarks")
-                                    detailPageUrl = "cms://${cms.index}/item/$vodId"
-                                    sourceId = this@MultiMediaPlugin.id
-                                    sourceName = this@MultiMediaPlugin.name
-                                })
+                        val reqUrl = appendQuery(cms.apiUrl, "ac=videolist&wd=$encoded&pg=$pg")
+                        val (raw, status) = httpGetWithStatus(reqUrl)
+                        if (raw != null) {
+                            val resp = JSONObject(raw)
+                            val pageCount = resp.optInt("pagecount", pg)
+                            val arr = resp.optJSONArray("list") ?: JSONArray()
+                            if (pg < pageCount && arr.length() > 0) anyHasMore.set(true)
+                            synchronized(lock) {
+                                for (i in 0 until arr.length()) {
+                                    val vod = arr.optJSONObject(i) ?: continue
+                                    val vodId = vod.optString("vod_id")
+                                    collected.add(VideoSearchResultEntity().apply {
+                                        title = "[${cms.name}] ${vod.optString("vod_name")}"
+                                        subtitle = listOf(
+                                            vod.optString("type_name"),
+                                            vod.optString("vod_remarks"),
+                                            vod.optString("vod_year")
+                                        ).filter { it.isNotBlank() }.joinToString(" / ")
+                                        cover = vod.optString("vod_pic")
+                                        duration = vod.optString("vod_remarks")
+                                        detailPageUrl = "cms://${cms.index}/item/$vodId"
+                                        sourceId = this@MultiMediaPlugin.id
+                                        sourceName = this@MultiMediaPlugin.name
+                                    })
+                                }
+                                logs.add("[${cms.name}] 命中${arr.length()}条")
                             }
+                        } else {
+                            synchronized(lock) { logs.add("[${cms.name}] 失败: $status") }
                         }
                     } catch (e: Exception) {
-                        e.printStackTrace()
+                        synchronized(lock) { logs.add("[${cms.name}] 异常: ${e.message}") }
                     } finally {
-                        finishOne()
+                        latch.countDown()
                     }
                 }
+            }
+
+            latch.await(10, TimeUnit.SECONDS)
+            context.putString("last_debug_log", "搜索[$keywords]诊断:\n" + logs.joinToString("\n"))
+            runOnMainThread {
+                onSuccess(BaseSearchResultEntity(hasMore = anyHasMore.get(), value = collected))
             }
         }
     }
@@ -557,7 +591,7 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         onError: (Throwable) -> Unit,
         onSuccess: (VideoDetailEntity) -> Unit
     ) {
-        doGetDetail(result.detailPageUrl, requestConfigs, onError, onSuccess)
+        doGetDetail(result.detailPageUrl, onError, onSuccess)
     }
 
     override fun getDetail(
@@ -566,117 +600,31 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         onError: (Throwable) -> Unit,
         onSuccess: (VideoDetailEntity) -> Unit
     ) {
-        doGetDetail(detailPageUrl, requestConfigs, onError, onSuccess)
+        doGetDetail(detailPageUrl, onError, onSuccess)
     }
 
     private fun doGetDetail(
         detailPageUrl: String,
-        requestConfigs: UrlRequest<*>.() -> Unit,
         onError: (Throwable) -> Unit,
         onSuccess: (VideoDetailEntity) -> Unit
     ) {
-        when {
-            detailPageUrl.startsWith("emby://item/") -> {
-                val itemId = detailPageUrl.removePrefix("emby://item/")
-                fetchEmbyDetail(detailPageUrl, itemId, requestConfigs, onError, onSuccess)
-            }
-
-            detailPageUrl.startsWith("cms://") -> {
-                val parts = detailPageUrl.removePrefix("cms://").split("/")
-                val srcIdx = parts.getOrNull(0)?.toIntOrNull()
-                val vodId = parts.getOrNull(2)
-                val cms = getCmsSources().firstOrNull { it.index == srcIdx }
-                if (cms == null || vodId.isNullOrEmpty()) {
-                    onError(IllegalStateException("无效的 CMS 详情地址: $detailPageUrl"))
-                    return
-                }
-                val reqUrl = appendQuery(cms.apiUrl, "ac=videolist&ids=$vodId")
-                OkHttpClientUtil.enqueue<String> {
-                    url(reqUrl)
-                    header("User-Agent", defaultUa)
-                    apply(requestConfigs)
-                    onError { onError(it) }
-                    onSuccess { raw ->
-                        try {
-                            val arr = JSONObject(raw).optJSONArray("list")
-                            if (arr == null || arr.length() == 0) {
-                                onError(IllegalStateException("[${cms.name}] 未找到影片详情"))
-                                return@onSuccess
-                            }
-                            val vod = arr.getJSONObject(0)
-                            val parsedChannels = parseCmsChannels(
-                                vod.optString("vod_play_from"),
-                                vod.optString("vod_play_url")
-                            )
-
-                            onSuccess(VideoDetailEntity().apply {
-                                id = "cms_${cms.index}_$vodId"
-                                title = vod.optString("vod_name")
-                                subtitle = listOf(
-                                    cms.name,
-                                    vod.optString("type_name"),
-                                    vod.optString("vod_year"),
-                                    vod.optString("vod_remarks")
-                                ).filter { it.isNotEmpty() }.joinToString(" · ")
-                                cover = vod.optString("vod_pic")
-                                description = vod.optString("vod_content")
-                                    .ifEmpty { vod.optString("vod_blurb") }
-                                    .replace(Regex("<[^>]*>"), "")
-                                    .trim()
-                                browserUrl = reqUrl
-                                url = detailPageUrl
-
-                                parsedChannels.forEachIndexed { chIdx, ch ->
-                                    channels.add(VideoDetailChannelEntity().apply {
-                                        id = (detailPageUrl + ch.groupName + chIdx).toMd5String()
-                                        title = if (ch.isDirectStream) "${ch.groupName} (直链)" else ch.groupName
-                                        weight = chIdx
-                                        videoDataList.addAll(ch.episodes.mapIndexed { epIdx, ep ->
-                                            VideoDetailDataEntity().apply {
-                                                id = (detailPageUrl + ch.groupName + epIdx).toMd5String()
-                                                title = ep.title
-                                                videoUrl = "cms_play|${ep.url}"
-                                                videoType = VideoType.Decode
-                                                canDownload = true
-                                            }
-                                        })
-                                    })
-                                }
-
-                                sourceId = this@MultiMediaPlugin.id
-                                sourceName = this@MultiMediaPlugin.name
-                            })
-                        } catch (e: Exception) {
-                            onError(e)
-                        }
-                    }
-                }
-            }
-
-            else -> onError(IllegalArgumentException("未知详情路由: $detailPageUrl"))
-        }
-    }
-
-    private fun fetchEmbyDetail(
-        detailPageUrl: String,
-        itemId: String,
-        requestConfigs: UrlRequest<*>.() -> Unit,
-        onError: (Throwable) -> Unit,
-        onSuccess: (VideoDetailEntity) -> Unit
-    ) {
-        resolveEmbyUserId(requestConfigs, onError) { uid ->
-            val server = embyServerPref.getText()
-            val headers = buildEmbyHeaders()
-            OkHttpClientUtil.enqueue<String> {
-                url("$server/Users/$uid/Items/$itemId?Fields=Overview,Genres,RunTimeTicks")
-                headers.forEach { (k, v) -> header(k, v) }
-                apply(requestConfigs)
-                onError { onError(it) }
-                onSuccess { raw ->
-                    try {
+        ioExecutor.execute {
+            runCatching {
+                when {
+                    detailPageUrl.startsWith("emby://item/") -> {
+                        val itemId = detailPageUrl.removePrefix("emby://item/")
+                        val uid = resolveEmbyUserIdSync()
+                        val server = embyServerPref.getText()
+                        val headers = buildEmbyHeaders()
+                        val (raw, status) = httpGetWithStatus(
+                            "$server/Users/$uid/Items/$itemId?Fields=Overview,Genres,RunTimeTicks",
+                            headers
+                        )
+                        if (raw == null) throw IllegalStateException("获取 Emby 详情失败: $status")
                         val item = JSONObject(raw)
                         val type = item.optString("Type")
-                        val baseEntity = VideoDetailEntity().apply {
+
+                        val detail = VideoDetailEntity().apply {
                             id = "emby_$itemId"
                             title = item.optString("Name")
                             subtitle = buildEmbySubtitle(item)
@@ -689,50 +637,42 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
                         }
 
                         if (type == "Series") {
-                            OkHttpClientUtil.enqueue<String> {
-                                url("$server/Shows/$itemId/Episodes?UserId=$uid&Fields=Overview")
-                                headers.forEach { (k, v) -> header(k, v) }
-                                apply(requestConfigs)
-                                onError { onError(it) }
-                                onSuccess { epRaw ->
-                                    try {
-                                        val eps = JSONObject(epRaw).optJSONArray("Items") ?: JSONArray()
-                                        val seasonMap = linkedMapOf<Int, MutableList<JSONObject>>()
-                                        for (i in 0 until eps.length()) {
-                                            val ep = eps.getJSONObject(i)
-                                            val seasonNum = ep.optInt("ParentIndexNumber", 1)
-                                            seasonMap.getOrPut(seasonNum) { mutableListOf() }.add(ep)
+                            val (epRaw, epStatus) = httpGetWithStatus(
+                                "$server/Shows/$itemId/Episodes?UserId=$uid&Fields=Overview",
+                                headers
+                            )
+                            if (epRaw == null) throw IllegalStateException("获取剧集失败: $epStatus")
+                            val eps = JSONObject(epRaw).optJSONArray("Items") ?: JSONArray()
+                            val seasonMap = linkedMapOf<Int, MutableList<JSONObject>>()
+                            for (i in 0 until eps.length()) {
+                                val ep = eps.optJSONObject(i) ?: continue
+                                val seasonNum = ep.optInt("ParentIndexNumber", 1)
+                                seasonMap.getOrPut(seasonNum) { mutableListOf() }.add(ep)
+                            }
+                            seasonMap.entries.sortedBy { it.key }.forEachIndexed { idx, (season, epList) ->
+                                detail.channels.add(VideoDetailChannelEntity().apply {
+                                    id = "emby_s_${itemId}_$season"
+                                    title = "第 $season 季"
+                                    weight = idx
+                                    videoDataList.addAll(
+                                        epList.sortedBy { it.optInt("IndexNumber", 0) }.map { ep ->
+                                            val epId = ep.optString("Id")
+                                            val epNum = ep.optInt("IndexNumber", 0)
+                                            val epName = ep.optString("Name")
+                                            VideoDetailDataEntity().apply {
+                                                id = "emby_ep_$epId"
+                                                cover = "$server/Items/$epId/Images/Primary"
+                                                title = if (epNum > 0) "E$epNum $epName" else epName
+                                                videoUrl = "emby_play|$epId"
+                                                videoType = VideoType.Decode
+                                                canDownload = true
+                                            }
                                         }
-                                        seasonMap.entries.sortedBy { it.key }.forEachIndexed { idx, (season, epList) ->
-                                            baseEntity.channels.add(VideoDetailChannelEntity().apply {
-                                                id = "emby_s_${itemId}_$season"
-                                                title = "第 $season 季"
-                                                weight = idx
-                                                videoDataList.addAll(
-                                                    epList.sortedBy { it.optInt("IndexNumber", 0) }.map { ep ->
-                                                        val epId = ep.optString("Id")
-                                                        val epNum = ep.optInt("IndexNumber", 0)
-                                                        val epName = ep.optString("Name")
-                                                        VideoDetailDataEntity().apply {
-                                                            id = "emby_ep_$epId"
-                                                            cover = "$server/Items/$epId/Images/Primary"
-                                                            title = if (epNum > 0) "E$epNum $epName" else epName
-                                                            videoUrl = "emby_play|$epId"
-                                                            videoType = VideoType.Decode
-                                                            canDownload = true
-                                                        }
-                                                    }
-                                                )
-                                            })
-                                        }
-                                        onSuccess(baseEntity)
-                                    } catch (e: Exception) {
-                                        onError(e)
-                                    }
-                                }
+                                    )
+                                })
                             }
                         } else {
-                            baseEntity.channels.add(VideoDetailChannelEntity().apply {
+                            detail.channels.add(VideoDetailChannelEntity().apply {
                                 id = "emby_movie_$itemId"
                                 title = "Emby 原画直连"
                                 weight = 0
@@ -744,12 +684,75 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
                                     canDownload = true
                                 })
                             })
-                            onSuccess(baseEntity)
                         }
-                    } catch (e: Exception) {
-                        onError(e)
+                        runOnMainThread { onSuccess(detail) }
                     }
+
+                    detailPageUrl.startsWith("cms://") -> {
+                        val parts = detailPageUrl.removePrefix("cms://").split("/")
+                        val srcIdx = parts.getOrNull(0)?.toIntOrNull()
+                        val vodId = parts.getOrNull(2)
+                        val cms = getCmsSources().firstOrNull { it.index == srcIdx }
+                            ?: throw IllegalStateException("无效的 CMS 详情路由")
+                        if (vodId.isNullOrEmpty()) throw IllegalStateException("缺少影片 ID")
+
+                        val reqUrl = appendQuery(cms.apiUrl, "ac=videolist&ids=${URLEncoder.encode(vodId, "UTF-8")}")
+                        val (raw, status) = httpGetWithStatus(reqUrl)
+                        if (raw == null) throw IllegalStateException("[${cms.name}] 获取详情失败: $status")
+
+                        val vod = JSONObject(raw).optJSONArray("list")?.optJSONObject(0)
+                            ?: throw IllegalStateException("[${cms.name}] 未解析到详情")
+
+                        val parsedChannels = parseCmsChannels(
+                            vod.optString("vod_play_from"),
+                            vod.optString("vod_play_url")
+                        )
+
+                        val detail = VideoDetailEntity().apply {
+                            id = "cms_${cms.index}_$vodId"
+                            title = vod.optString("vod_name")
+                            subtitle = listOf(
+                                cms.name,
+                                vod.optString("type_name"),
+                                vod.optString("vod_year"),
+                                vod.optString("vod_remarks")
+                            ).filter { it.isNotBlank() }.joinToString(" · ")
+                            cover = vod.optString("vod_pic")
+                            description = vod.optString("vod_content")
+                                .ifEmpty { vod.optString("vod_blurb") }
+                                .replace("&nbsp;", " ")
+                                .replace(Regex("<[^>]*>"), "")
+                                .trim()
+                            browserUrl = reqUrl
+                            url = detailPageUrl
+
+                            parsedChannels.forEachIndexed { chIdx, ch ->
+                                channels.add(VideoDetailChannelEntity().apply {
+                                    id = (detailPageUrl + ch.groupName + chIdx).toMd5String()
+                                    title = if (ch.isDirectStream) "${ch.groupName} (直链)" else ch.groupName
+                                    weight = chIdx
+                                    videoDataList.addAll(ch.episodes.mapIndexed { epIdx, ep ->
+                                        VideoDetailDataEntity().apply {
+                                            id = (detailPageUrl + ch.groupName + epIdx).toMd5String()
+                                            title = ep.title
+                                            videoUrl = "cms_play|${ep.url}"
+                                            videoType = VideoType.Decode
+                                            canDownload = true
+                                        }
+                                    })
+                                })
+                            }
+
+                            sourceId = this@MultiMediaPlugin.id
+                            sourceName = this@MultiMediaPlugin.name
+                        }
+                        runOnMainThread { onSuccess(detail) }
+                    }
+
+                    else -> throw IllegalArgumentException("未知详情路由: $detailPageUrl")
                 }
+            }.onFailure { err ->
+                runOnMainThread { onError(err) }
             }
         }
     }
@@ -762,77 +765,47 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         onError: (Throwable) -> Unit,
         onSuccess: (PlayUrlEntity) -> Unit
     ) {
-        val raw = dataItem.videoUrl
-        when {
-            raw.startsWith("emby_play|") -> {
-                val epId = raw.removePrefix("emby_play|")
-                val server = embyServerPref.getText()
-                val key = URLEncoder.encode(embyApiKeyPref.getText(), "UTF-8")
-                val streamUrl = "$server/Videos/$epId/stream?static=true&api_key=$key"
-                onSuccess(
-                    PlayUrlEntity(
-                        url = streamUrl,
-                        headers = buildEmbyHeaders(),
-                        danmakuFile = null
-                    )
-                )
-            }
-
-            raw.startsWith("cms_play|") -> {
-                val playUrl = raw.removePrefix("cms_play|")
-                resolveCmsPlayUrl(playUrl, onSuccess)
-            }
-
-            else -> onError(IllegalArgumentException("未知播放协议: $raw"))
-        }
-    }
-
-    private fun resolveCmsPlayUrl(
-        rawUrl: String,
-        onSuccess: (PlayUrlEntity) -> Unit
-    ) {
-        val rule = buildAdBlockRule()
-        val headers = hashMapOf("User-Agent" to defaultUa)
-
-        if (!rule.enabled || !rawUrl.contains(".m3u8", ignoreCase = true)) {
-            onSuccess(
-                PlayUrlEntity(
-                    url = rawUrl,
-                    headers = headers,
-                    danmakuFile = null
-                )
-            )
-            return
-        }
-
-        playExecutor.execute {
-            val targetUrl = try {
-                val (report, _) = M3u8AdCleaner.fetchAndCleanWithReport(
-                    url = rawUrl,
-                    headers = headers,
-                    rule = rule
-                )
-                when {
-                    report != null && report.keptSegCount < report.rawSegCount -> {
-                        LocalM3u8Proxy.register(report.cleanedContent)
+        ioExecutor.execute {
+            val raw = dataItem.videoUrl
+            when {
+                raw.startsWith("emby_play|") -> {
+                    val epId = raw.removePrefix("emby_play|").trim()
+                    val server = embyServerPref.getText()
+                    val key = URLEncoder.encode(embyApiKeyPref.getText(), "UTF-8")
+                    val streamUrl = "$server/Videos/$epId/stream?static=true&api_key=$key"
+                    runOnMainThread {
+                        onSuccess(PlayUrlEntity(url = streamUrl, headers = buildEmbyHeaders()))
                     }
-                    report != null -> {
-                        report.finalUrl
-                    }
-                    else -> rawUrl
                 }
-            } catch (e: Throwable) {
-                e.printStackTrace()
-                rawUrl
-            }
 
-            onSuccess(
-                PlayUrlEntity(
-                    url = targetUrl,
-                    headers = headers,
-                    danmakuFile = null
-                )
-            )
+                raw.startsWith("cms_play|") -> {
+                    val actualUrl = raw.removePrefix("cms_play|").trim()
+                    val playHeaders = hashMapOf("User-Agent" to DEFAULT_UA)
+                    val rule = buildAdBlockRule()
+                    val shouldClean = rule.enabled && actualUrl.contains(".m3u8", ignoreCase = true)
+
+                    val finalPlayUrl = if (shouldClean) {
+                        val (report, status) = M3u8AdCleaner.fetchAndCleanWithReport(actualUrl, playHeaders, rule)
+                        context.putString("last_debug_log", "原始: $actualUrl\n状态: $status")
+                        runOnMainThread { context.showToast("去广告: $status") }
+                        if (report != null && report.keptSegCount < report.rawSegCount) {
+                            LocalM3u8Proxy.register(report.cleanedContent)
+                        } else if (report != null) {
+                            report.finalUrl
+                        } else {
+                            actualUrl
+                        }
+                    } else {
+                        actualUrl
+                    }
+
+                    runOnMainThread {
+                        onSuccess(PlayUrlEntity(url = finalPlayUrl, headers = playHeaders))
+                    }
+                }
+
+                else -> runOnMainThread { onError(IllegalArgumentException("未知播放协议: $raw")) }
+            }
         }
     }
 
@@ -875,38 +848,59 @@ class MultiMediaPlugin(context: JarSourceContext) : BaseJarSource(context) {
         return list.sortedByDescending { it.isDirectStream }
     }
 
-    private fun resolveEmbyUserId(
-        requestConfigs: UrlRequest<*>.() -> Unit,
-        onError: (Throwable) -> Unit,
-        onResolved: (String) -> Unit
-    ) {
+    private fun resolveEmbyUserIdSync(): String {
         val saved = embyUserIdPref.getText()
-        if (saved.isNotEmpty()) {
-            onResolved(saved)
-            return
-        }
+        if (saved.isNotEmpty()) return saved
+
         val server = embyServerPref.getText()
-        val headers = buildEmbyHeaders()
-        OkHttpClientUtil.enqueue<String> {
-            url("$server/Users")
-            headers.forEach { (k, v) -> header(k, v) }
-            apply(requestConfigs)
-            onError { onError(it) }
-            onSuccess { raw ->
-                try {
-                    val users = JSONArray(raw)
-                    if (users.length() > 0) {
-                        val uid = users.getJSONObject(0).optString("Id")
-                        context.putString("emby_user_id", uid)
-                        onResolved(uid)
-                    } else {
-                        onError(IllegalStateException("未获取到 Emby/Jellyfin 用户，请手动填写 User ID"))
-                    }
-                } catch (e: Exception) {
-                    onError(e)
+        val (raw, status) = httpGetWithStatus("$server/Users", buildEmbyHeaders())
+        if (raw == null) throw IllegalStateException("获取 Emby 用户失败: $status")
+        val users = JSONArray(raw)
+        if (users.length() == 0) throw IllegalStateException("未获取到 Emby 用户，请手动填写 User ID")
+        val uid = users.getJSONObject(0).optString("Id")
+        context.putString("emby_user_id", uid)
+        return uid
+    }
+
+    private fun httpGetWithStatus(
+        urlStr: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutMs: Int = 8000
+    ): Pair<String?, String> {
+        var currentUrl = urlStr
+        for (hop in 0..4) {
+            var conn: HttpURLConnection? = null
+            try {
+                val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = timeoutMs
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", headers["User-Agent"] ?: DEFAULT_UA)
+                    setRequestProperty("Accept", "application/json, */*")
+                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
                 }
+                conn = connection
+                val code = connection.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = connection.getHeaderField("Location") ?: return null to "重定向无Location"
+                    currentUrl = URI(currentUrl).resolve(loc).toString()
+                    continue
+                }
+                if (code !in 200..299) {
+                    return null to "HTTP $code"
+                }
+                val body = BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use {
+                    it.readText()
+                }
+                return body to "OK"
+            } catch (e: Exception) {
+                return null to "${e.javaClass.simpleName}: ${e.message}"
+            } finally {
+                conn?.disconnect()
             }
         }
+        return null to "重定向次数过多"
     }
 
     private fun appendQuery(base: String, query: String): String {
